@@ -1,0 +1,297 @@
+---
+title: "Pinterest: Analyzing a Commercial Recommender System"
+subtitle: "Scenario Design · Reverse Engineering · Recommendations"
+author: "Yeimi Perez"
+date: "2026-11-12"
+format:
+  revealjs:
+    theme: simple
+    slide-number: c/t
+    transition: fade
+    center: false
+    incremental: false
+    navigation-mode: linear
+    controls: true
+    progress: true
+    hash: true
+    embed-resources: true
+    width: 1280
+    height: 720
+    margin: 0.075
+    footer: "DATA 607  |  Discussion 11"
+    code-overflow: wrap
+include-in-header:
+  text: |
+    <style>
+      /* Inherited typography and dimensions from the approved GoodRx deck. */
+      .reveal { font-family: "Aptos", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+        font-size: 24px; color: #243640; font-weight: 400; letter-spacing: -0.007em; }
+      .reveal .slides { text-align: left; }
+      .reveal .slides section { padding: 6px 3px; }
+      .reveal h1, .reveal h2, .reveal h3 { font-family: "Aptos Display", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+        color: #0d5963; font-weight: 700; text-transform: none; text-shadow: none;
+        letter-spacing: -0.025em; }
+      .reveal h1 { font-size: 1.72em; line-height: 1.12; margin-bottom: .28em; }
+      .reveal h2 { font-size: 1.43em; line-height: 1.18; margin: 0 0 .53em;
+        padding-bottom: .20em; border-bottom: 2px solid #bfe2df; }
+      .reveal h3 { font-size: 1.06em; }
+      .reveal p { line-height: 1.39; margin: .33em 0 .51em; }
+      .reveal ul, .reveal ol { margin: .24em 0 .50em 1.08em; }
+      .reveal li { line-height: 1.34; margin-bottom: .20em; }
+      .reveal strong { font-weight: 700; color: #173b46; }
+      .reveal a { color: #087f83; text-decoration: underline; text-underline-offset: 2px; }
+      .reveal table { font-size: .80em; width: 100%; margin: .35em 0;
+        line-height: 1.27; border-collapse: collapse; }
+      .reveal th, .reveal td { padding: .39em .53em; border-bottom: 1px solid #dce9eb;
+        vertical-align: top; }
+      .reveal th { background: #e7f5f3; color: #0d5963; font-weight: 700; }
+      .reveal .source { font-size: .56em; color: #637681; line-height: 1.33; margin-top: .7em; }
+      .reveal .small { font-size: .85em; }
+      .reveal .very-small { font-size: .76em; }
+      .reveal .takeaway { background: #ecf7f5; border-left: 4px solid #18887d;
+        padding: .48em .68em; border-radius: 4px; margin-top: .55em; line-height: 1.34; }
+      .reveal .note { background: #f3f6f8; border-left: 4px solid #7b929d;
+        padding: .40em .64em; border-radius: 4px; margin-top: .52em; font-size: .88em; }
+      .reveal .references { font-size: .67em; line-height: 1.30; }
+      .reveal .references li { margin-bottom: .33em; }
+      .reveal .slide-number, .reveal .footer { font-size: 13px; color: #687783; }
+      .reveal .progress, .reveal .controls { color: #16877f; }
+      .reveal .title-slide { text-align: left; }
+      .reveal .title-slide h1 { font-size: 1.80em; }
+      .reveal .pipeline { display: grid; grid-template-columns: repeat(4, 1fr); gap: .36em; margin: .6em 0; }
+      .reveal .stage { padding: .65em .45em; background: #eaf5f4; border: 1px solid #bcded9;
+        border-radius: 7px; min-height: 3.8em; box-sizing: border-box; font-size: .84em; }
+      .reveal .stage b { color: #0d5963; display: block; margin-bottom: .3em; }
+      .reveal .stage span { font-size: .78em; line-height: 1.25; display: block; }
+      .reveal .two-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 1em; }
+      .reveal .two-cols > div { min-width: 0; }
+      .reveal .slide-compact { font-size: .9em; }
+    </style>
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+## 1. Selected Recommender & Research Question
+
+**Selected website:** [Pinterest](https://www.pinterest.com/) — a visual discovery platform that recommends Pins, boards, and ideas based on user interests and activity.
+
+- A **Pin** may contain an image or video, description, and link; users organize Pins into **boards**.
+- The **Home feed** surfaces personalized Pins using signals such as saved content, engagement, followed accounts, and searches.
+- Pinterest has publicly documented recommender technology, including **Pixie** and more recent multi-stage feed ranking.
+
+<div class="takeaway"><strong>Research question:</strong> How does Pinterest translate user activity into personalized recommendations, and how could it improve discovery, user control, and lasting satisfaction?</div>
+
+<div class="source">Sources: [Pinterest Help — Home feed](https://help.pinterest.com/en/article/explore-the-home-feed); [Eksombatchai et al. (2018), Pixie](https://cs.stanford.edu/~jure/pubs/pixie-www18.pdf).</div>
+
+## 2. Scenario Design — Users' Perspective
+
+| Temkin's three questions | Pinterest user analysis |
+|---|---|
+| **1. Who are the target users?** | People exploring ideas for recipes, crafts, home decor, fashion, events, shopping, and personal projects. |
+| **2. What are their key goals?** | Find relevant inspiration quickly; discover unfamiliar yet useful ideas; save and organize choices for future action. |
+| **3. How can Pinterest help?** | Recommend Pins matched to interests, reveal related ideas, permit saving into boards, and offer feedback controls to refine the feed. |
+
+<div class="takeaway"><strong>User-centered goal:</strong> Help a person move from inspiration to an actionable idea—not merely maximize the number of Pins viewed.</div>
+
+<div class="source">Sources: Temkin (2004), as described in the assignment; [Pinterest Help — Home feed](https://help.pinterest.com/en/article/explore-the-home-feed); [Pinterest Pinner Promise](https://help.pinterest.com/en/article/review-the-pinner-promise).</div>
+
+## 3. Scenario Design — Pinterest's Perspective
+
+| Temkin's three questions | Organizational analysis |
+|---|---|
+| **1. Who are the target users?** | Pinners seeking inspiration; the marketplace also serves creators, merchants, and advertisers. |
+| **2. What are their key goals?** | Sustain useful discovery, repeat visits, user trust, healthy engagement, and a viable discovery/advertising business. |
+| **3. How can Pinterest help?** | Deliver relevant and diverse recommendations, rapidly adapt to changing interests, support content discovery, and measure long-term user value. |
+
+**Potential tension:** Optimizing clicks or saves today does not necessarily improve what users find useful next month.
+
+<div class="source">Sources: [Pinterest Engineering — Pinner Progression (2026)](https://medium.com/pinterest-engineering/pinner-progression-better-use-case-representation-driving-weekly-active-user-growth-at-pinterest-bd2131ab238a); [Multi-objective Optimization (2026)](https://medium.com/pinterest-engineering/evolution-of-multi-objective-optimization-at-pinterest-home-feed-06657e33cd10).</div>
+
+## 4. Reverse Engineering — What a User Can See
+
+| Interface or action | Recommendation evidence |
+|---|---|
+| **Home feed** | Pinterest says recommended Pins reflect boards, engaged Pins, searches, and followed accounts. |
+| **Open a Pin** | Related ideas appear below the selected Pin. |
+| **Save to a board** | Organizes interests; creates a useful signal linking Pins and boards. |
+| **See more / See fewer** | Explicitly tells the feed to adjust similar recommendations. |
+| **Refine recommendations** | Users can reduce recommendations tied to selected activity and certain AI-content categories. |
+
+<div class="note"><strong>Method:</strong> Documented interface and engineering research were reviewed. A controlled live account audit was <em>not</em> performed; results may differ by account, device, and region.</div>
+
+<div class="source">Sources: [Home feed](https://help.pinterest.com/en/article/explore-the-home-feed); [See more or fewer Pins](https://help.pinterest.com/en/article/hide-a-pin-on-your-home-feed); [Refine recommendations](https://help.pinterest.com/en/article/tune-your-home-feed).</div>
+
+## 5. Reverse Engineering — Signals and Data
+
+**Observed or publicly documented signals**
+
+- **Implicit interactions:** Saves, searches, browsing, Pin engagement, and follows.
+- **Item relationships:** A Pin can be saved to several boards; boards connect related Pins.
+- **Context and user information:** Pinterest's newer models use user, item, and request-level information in scoring.
+- **Explicit preferences:** “See more/less” and recommendation-refinement settings.
+
+**Data-science interpretation:** A sparse user–Pin interaction table can help describe interests, while the Pin–board graph captures relationships even without star ratings.
+
+<div class="note"><strong>Important:</strong> Treat clicks and saves as <em>signals</em>, not guaranteed satisfaction. A search may represent a short-term project rather than a permanent interest.</div>
+
+<div class="source">Sources: [Pixie (2018)](https://cs.stanford.edu/~jure/pubs/pixie-www18.pdf); [Pre-ranking (2025)](https://medium.com/pinterest-engineering/modernizing-home-feed-pre-ranking-stage-e636c9cdc36b); [Pinner Progression (2026)](https://medium.com/pinterest-engineering/pinner-progression-better-use-case-representation-driving-weekly-active-user-growth-at-pinterest-bd2131ab238a).</div>
+
+## 6. Reverse Engineering — Pixie: A Documented Algorithm
+
+**Pixie (published 2018)** modeled relationships as a **bipartite graph**:
+
+- One node type represents **Pins**; another represents **boards**.
+- An edge exists when a Pin was saved to a board.
+- A personalized set of **query Pins** starts short **random walks** through the graph: Pin → board → related Pin.
+- Frequently visited candidate Pins receive stronger relatedness signals; weighting and graph pruning improve relevance and speed.
+
+<div class="takeaway"><strong>Why this is recommendation technology:</strong> Pinterest can find new Pins connected through many people's curation patterns without relying only on keyword matching.</div>
+
+<div class="source">Source: Eksombatchai et al. (2018), [<em>Pixie: A System for Recommending 3+ Billion Items to 200+ Million Users in Real-Time</em>](https://cs.stanford.edu/~jure/pubs/pixie-www18.pdf). This is documented historical architecture, not a complete description of the current feed.</div>
+
+## 7. Reverse Engineering — An Example Graph Walk
+
+**Illustrative example (not actual Pinterest data)**
+
+| Connection | Meaning |
+|---|---|
+| Pin A → Board “Small Balconies” | Someone saved a balcony decor idea to that board. |
+| Board “Small Balconies” → Pin B | The same board contains a small-space planter idea. |
+| Pin B → Board “Urban Gardening” | That Pin also connects to a gardening collection. |
+| Board “Urban Gardening” → Pin C | The system can discover another relevant planter idea. |
+
+<div class="takeaway"><strong>Interpretation:</strong> Starting from Pin A, a graph walk can discover Pin C through shared board relationships—even if the Pins use different words.</div>
+
+**What the method learns:** Co-curation provides an item–item relatedness signal. It is not a claim that every user who saved Pin A will like Pin C.
+
+<div class="source">Method adapted for teaching from [Pixie (2018)](https://cs.stanford.edu/~jure/pubs/pixie-www18.pdf); example Pins and boards are fictional.</div>
+
+## 8. Reverse Engineering — Today's Multi-Stage Funnel
+
+<div class="pipeline">
+  <div class="stage"><b>1 · Retrieval</b><span>Gather promising candidate Pins from multiple sources.</span></div>
+  <div class="stage"><b>2 · Pre-ranking</b><span>Efficiently score and narrow the candidate set.</span></div>
+  <div class="stage"><b>3 · Ranking</b><span>Predict relevant user–Pin outcomes using richer features.</span></div>
+  <div class="stage"><b>4 · Re-ranking</b><span>Compose the final feed using diversity and multiple objectives.</span></div>
+</div>
+
+- Pinterest Engineering explicitly describes these four stages in recent publications.
+- Its **2025 pre-ranking work** uses user/context features and item-level processing to improve scoring at scale.
+- Its **2026 re-ranking research** discusses balancing relevance, content diversity, and long-term engagement.
+
+<div class="source">Sources: [Modernizing Home Feed Pre-Ranking Stage (2025)](https://medium.com/pinterest-engineering/modernizing-home-feed-pre-ranking-stage-e636c9cdc36b); [Evolution of Multi-Objective Optimization (2026)](https://medium.com/pinterest-engineering/evolution-of-multi-objective-optimization-at-pinterest-home-feed-06657e33cd10).</div>
+
+## 9. How the Recommendation Methods Fit Together
+
+| Method or concept | Pinterest connection |
+|---|---|
+| **Item relationships** | Shared boards link Pins; Pixie traverses these Pin–board connections. |
+| **Behavioral preferences** | Saves, searches, and engagements indicate interests; many user–Pin pairs are unobserved. |
+| **Content information** | Pin topics, text, and learned representations help identify relevance and reduce poor graph connections. |
+| **Compressed representations** | Modern scoring models use learned user/item representations to handle large-scale matching. |
+| **Diversity-aware ranking** | Final-feed re-ranking balances relatedness with varied recommendations. |
+
+<div class="note"><strong>Do not overstate:</strong> Pixie is a graph-based recommendation method informed by collective saves. It is not evidence that Pinterest currently relies on a single traditional user–user cosine-similarity model.</div>
+
+<div class="source">Sources: [Pixie (2018)](https://cs.stanford.edu/~jure/pubs/pixie-www18.pdf); [Pre-ranking (2025)](https://medium.com/pinterest-engineering/modernizing-home-feed-pre-ranking-stage-e636c9cdc36b); [Multi-objective Optimization (2026)](https://medium.com/pinterest-engineering/evolution-of-multi-objective-optimization-at-pinterest-home-feed-06657e33cd10).</div>
+
+## 10. What the Evidence Supports — and Doesn't
+
+| Documented | Not established by these sources |
+|---|---|
+| Pixie used graph random walks over Pins and boards (2018). | That Pixie alone determines every current Home feed recommendation. |
+| Pinterest uses retrieval, pre-ranking, ranking, and re-ranking (2025–26). | Exact live model parameters, weights, or source code for all stages. |
+| Diversity and long-term objectives are part of recent engineering work. | The exact recommendation shown to a specific account without a controlled audit. |
+| Users can tune recommendations through available controls. | That all recommendation inputs or impacts are fully understandable to users. |
+
+<div class="takeaway"><strong>Reverse-engineering conclusion:</strong> Pinterest provides enough published architecture to explain actual algorithmic components, while the complete production implementation remains proprietary.</div>
+
+<div class="source">Sources: [Pixie (2018)](https://cs.stanford.edu/~jure/pubs/pixie-www18.pdf); [Pinterest Engineering (2025)](https://medium.com/pinterest-engineering/modernizing-home-feed-pre-ranking-stage-e636c9cdc36b); [Pinterest Engineering (2026)](https://medium.com/pinterest-engineering/evolution-of-multi-objective-optimization-at-pinterest-home-feed-06657e33cd10).</div>
+
+## 11. Recommendation 1 — Stronger Goal-Based Controls
+
+**Problem:** A short-term search (e.g., one birthday party) may not represent a user's lasting interests.
+
+**Proposed improvement**
+
+- Allow users to mark an interest as a **one-time project**, **current project**, or **ongoing interest**.
+- Offer a temporary **“focus my feed on this board”** mode, with a clear end date or off switch.
+- Explain which stated goal or board prompted a recommendation and allow correction.
+
+**Why it helps:** Serves the user's current purpose without assuming every interaction reflects a permanent preference.
+
+<div class="note">Pinterest already offers recommendation-refinement controls and has published work on persistent use-case understanding. These are proposed extensions, not claims that it lacks personalization controls.</div>
+
+<div class="source">Sources: [Refine recommendations](https://help.pinterest.com/en/article/tune-your-home-feed); [Pinner Progression (2026)](https://medium.com/pinterest-engineering/pinner-progression-better-use-case-representation-driving-weekly-active-user-growth-at-pinterest-bd2131ab238a).</div>
+
+## 12. Recommendation 2 — Better Novelty and Variety
+
+**Problem:** Repeatedly showing near-duplicate Pins can make discovery less useful, even when each Pin appears relevant.
+
+**Proposed improvement**
+
+- Add a user-selectable **Explore more / Stay focused** balance for each project or board.
+- Use item similarity and topic coverage to limit near-duplicates within a short feed segment.
+- Reserve a controlled portion of recommendations for relevant, less-exposed creators or ideas; evaluate quality safeguards.
+
+**Why it helps:** Supports the long tail of useful content while still serving the user's stated goal.
+
+<div class="note">Pinterest already uses diversity-aware re-ranking. The proposal adds more transparent <em>user-level control</em> over that tradeoff.</div>
+
+<div class="source">Source: [Pinterest Engineering — Multi-Objective Optimization (2026)](https://medium.com/pinterest-engineering/evolution-of-multi-objective-optimization-at-pinterest-home-feed-06657e33cd10).</div>
+
+## 13. Recommendation 3 — More Actionable Feedback
+
+**Problem:** Clicking or saving a Pin measures engagement, but does not necessarily mean the recommendation helped complete a task.
+
+**Proposed improvement**
+
+- Offer optional feedback such as **Useful for my project**, **Already tried**, or **Not relevant now**.
+- Where appropriate, allow a user to mark a board or project **completed** so old recommendations can fade.
+- Use opt-in, privacy-conscious signals to evaluate helpful outcomes—not simply additional feed views.
+
+**Why it helps:** Makes the recommender more sensitive to completed goals and the difference between curiosity and lasting value.
+
+<div class="source">Source: [Pinterest Engineering — Pinner Progression (2026)](https://medium.com/pinterest-engineering/pinner-progression-better-use-case-representation-driving-weekly-active-user-growth-at-pinterest-bd2131ab238a).</div>
+
+## 14. How to Test the Proposed Improvements
+
+| Test | Suggested metric |
+|---|---|
+| **Goal-control A/B test** | Task completion/self-reported usefulness; repeated unwanted Pins. |
+| **Novelty setting A/B test** | Unique useful Pins saved; creator/topic coverage; negative feedback. |
+| **Project-completion feedback** | Reduction in stale recommendations after completion. |
+| **Long-term retention check** | Return visits and sustained project use, not only same-day clicks. |
+| **Technical guardrails** | Serving latency, feed quality, complaint rates, and privacy safeguards. |
+
+**Evaluation principle:** Compare against the current experience, segment by new versus established users, and monitor for unintended effects.
+
+<div class="note">These are <strong>proposed</strong> evaluations. No user experiment or new model was conducted for this assignment.</div>
+
+<div class="source">Related evidence: [Pre-ranking (2025)](https://medium.com/pinterest-engineering/modernizing-home-feed-pre-ranking-stage-e636c9cdc36b); [Multi-objective Optimization (2026)](https://medium.com/pinterest-engineering/evolution-of-multi-objective-optimization-at-pinterest-home-feed-06657e33cd10).</div>
+
+## 15. Conclusion — Start With the User's Goal
+
+- **Scenario design:** Users want useful inspiration and project progress; Pinterest wants relevant discovery, repeat use, trust, and sustainable engagement.
+- **Reverse engineering:** Published evidence supports a historical graph-based Pixie algorithm and a newer multi-stage feed pipeline with diversity-aware re-ranking.
+- **Recommended improvements:** More explicit project goals, adjustable novelty, and feedback tied to actual usefulness.
+
+<div class="takeaway"><strong>Bottom line:</strong> A strong recommender should not only predict the next Pin a user might click; it should help that person find ideas they can genuinely use.</div>
+
+<div class="source">Synthesis based on the cited Pinterest documentation and Temkin's three-question Scenario Design framework.</div>
+
+## 16. References {.smaller}
+
+<div class="references">
+
+1. Eksombatchai, C., et al. (2018). [*Pixie: A System for Recommending 3+ Billion Items to 200+ Million Users in Real-Time*](https://cs.stanford.edu/~jure/pubs/pixie-www18.pdf). *Proceedings of The Web Conference*. https://doi.org/10.1145/3178876.3186046
+2. Pinterest Engineering. (2025, May 29). [*Modernizing Home Feed Pre-Ranking Stage*](https://medium.com/pinterest-engineering/modernizing-home-feed-pre-ranking-stage-e636c9cdc36b).
+3. Pinterest Engineering. (2026, April 7). [*Evolution of Multi-Objective Optimization at Pinterest Home Feed*](https://medium.com/pinterest-engineering/evolution-of-multi-objective-optimization-at-pinterest-home-feed-06657e33cd10).
+4. Pinterest Engineering. (2026, July 27). [*Pinner Progression: Better Use-Case Representation Driving Weekly Active User Growth at Pinterest*](https://medium.com/pinterest-engineering/pinner-progression-better-use-case-representation-driving-weekly-active-user-growth-at-pinterest-bd2131ab238a).
+5. Pinterest Help. (n.d.). [*Explore the home feed*](https://help.pinterest.com/en/article/explore-the-home-feed); [*See more or fewer recommended Pins*](https://help.pinterest.com/en/article/hide-a-pin-on-your-home-feed); [*Refine your recommendations*](https://help.pinterest.com/en/article/tune-your-home-feed).
+6. Pinterest Help. (n.d.). [*Review the Pinner Promise*](https://help.pinterest.com/en/article/review-the-pinner-promise).
+7. Temkin, B. D. (2004). *Scenario Design: A Disciplined Approach to Customer Experience*. Forrester Research. Framework summarized in the DATA 607 assignment.
+
+</div>
