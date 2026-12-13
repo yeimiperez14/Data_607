@@ -1,0 +1,833 @@
+---
+title: "Model B: Predicting Medication Adherence Recovery Opportunity"
+author: "Yeimi Perez"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+  freeze: false
+---
+
+## Abstract
+
+Medication adherence measures identify whether Medicare Part D members achieve a proportion of days covered (PDC) of at least 80%, but a current PDC alone does not show whether an at-risk member still has enough time and an actionable path to recover before year-end. This project develops an initial analytical foundation for **Model B**, a recovery-opportunity model focused on members who are already at risk of non-adherence but remain mathematically capable of reaching the 80% threshold. The analysis uses a synthetic member-level CSV dataset designed around adherence history, refill behavior, recoverability math, barriers, formulary and benefit changes, prescriber access, active refills, and outreach history. A second data source is obtained from the CMS Data API in JSON format to demonstrate reproducible API acquisition and provide external Medicare Part D prescribing context. The project follows an OSEMN-style workflow: obtain, scrub, explore, model, and interpret. Statistical comparisons, visualizations, logistic regression, and a decision tree are used to identify factors associated with successful recovery. Because the member-level dataset is synthetic, results are demonstrations of the proposed analytic framework rather than estimates of real Medicare member outcomes.
+
+## 1. Business Question and Motivation
+
+### Business question
+
+> **Among Medicare Part D members who meet medication-adherence measure eligibility criteria, are currently at risk, and remain mathematically capable of reaching PDC >= 80%, which cases are most likely to recover before year-end?**
+
+A second operational question is:
+
+> **How much time remains before the member reaches a PDC dead end, and does the likely time needed to resolve the current barrier leave enough opportunity for an intervention to make a difference?**
+
+Medication adherence programs often know a member's current PDC and whether the member is below target. However, two members with the same PDC can have very different recovery opportunities. One may have months remaining, active prescription refills, a recent prescriber visit, and an easily resolved pharmacy issue. Another may have only a few days of mathematical recovery opportunity remaining, no refills, and a provider appointment requirement.
+
+Model B therefore focuses on **recovery opportunity**, rather than simply repeating a risk model. The intent is to combine adherence math with operational factors that may affect whether a case can realistically be resolved in time.
+
+::: {.callout-note}
+### What this section establishes
+This section defines the exact outcome that the project is trying to understand. Model B is **not** intended to replace the official CMS PDC calculation. It uses information available earlier in the measurement year to study which already-at-risk cases may still have an opportunity to reach the final adherence threshold.
+:::
+
+## 2. CMS Measure Context and Model B Eligibility Gate
+
+The current CMS Part D adherence measures for diabetes medications, RAS antagonists, and statins define adherence using **PDC >= 80%**. Across these measures, the denominator generally requires a Medicare Part D beneficiary age 18 or older, at least two qualifying fills on unique dates of service, a treatment period of at least 91 days, and continuous Part D enrollment during that treatment period. The treatment period begins with the index prescription start date (IPSD), which is the earliest qualifying target-medication service date during the measurement year.
+
+The current CMS specifications also contain measure-specific exclusions. The synthetic development file represents hospice and ESRD/dialysis exclusions for all three adherence measures; insulin during the treatment period is represented as an exclusion for the diabetes adherence measure, and sacubitril/valsartan during the treatment period is represented for the RAS adherence measure. The statin adherence measure represented here uses hospice and ESRD/dialysis exclusions.
+
+These CMS rules are used as **gates**, not predictors. Model B should only score cases that belong in the applicable adherence-measure population.
+
+::: {.callout-warning}
+### Simplifying assumption in this synthetic prototype
+The starter synthetic file uses a simplified 365-day horizon for some recoverability calculations. The official CMS calculation is based on each beneficiary's treatment period beginning at the IPSD and includes additional adjustments such as overlapping fills and inpatient/SNF stays. Therefore, `recovery_slack_days`, `max_possible_pdc`, and the prototype dead-end date in this project demonstrate the **Model B concept**, but they should be recalculated from exact CMS treatment-period logic before any real implementation.
+:::
+
+## 3. Data Science Workflow
+
+The project follows an OSEMN-style workflow:
+
+1. **Obtain** — import the synthetic member-level CSV and acquire a second source from the CMS Data API.
+2. **Scrub** — convert dates and logical fields, verify ranges, and apply eligibility/recoverability gates.
+3. **Explore** — summarize the Model B population and visualize recovery patterns.
+4. **Model** — perform statistical comparisons, fit an interpretable logistic-regression model, and compare it with a decision tree.
+5. **Interpret** — translate findings into an operational recovery-opportunity framework and document limitations.
+
+::: {.callout-tip}
+### Why use a workflow?
+The workflow makes the analysis reproducible and separates data acquisition, cleaning, exploration, and modeling. It also makes it easier to replace the synthetic CSV later with governed Lakehouse or operational data while preserving the same analysis structure.
+:::
+
+## 4. Setup
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(lubridate)
+library(jsonlite)
+library(broom)
+library(rpart)
+library(knitr)
+
+set.seed(607)
+
+theme_set(theme_minimal(base_size = 12))
+```
+
+::: {.callout-note}
+### What the setup code does
+This chunk loads the packages used throughout the project. `tidyverse` is used for data cleaning and visualization, `lubridate` for dates, `jsonlite` for the CMS API JSON source, `broom` for readable model output, and `rpart` for the decision tree. A fixed random seed is used so the train/test split can be reproduced.
+:::
+
+## 5. Obtain Data
+
+### 4.1 Source 1 — Synthetic Model B member-level CSV
+
+The primary development dataset is synthetic. It was designed specifically to represent the types of variables that would be needed for a future Model B implementation without using protected member data.
+
+```{r}
+#| label: import-synthetic
+
+model_b_raw <- read_csv(
+  "data/Model_B_Synthetic_Starter_Data.csv",
+  show_col_types = FALSE
+)
+
+glimpse(model_b_raw)
+```
+
+::: {.callout-note}
+### What this code does
+`read_csv()` imports the synthetic member-level file using a **relative path**, so the project does not depend on a local Mac or Windows directory. `glimpse()` provides a quick check of the number of rows, variables, and data types.
+
+### Why synthetic data are being used
+The proposed Model B requires member-level variables that are unlikely to be available together in a single public dataset, such as current PDC, active refills remaining, last prescriber visit, barrier type, benefit/formulary changes, outreach response, and eventual recovery. Synthetic data allow the workflow and model design to be tested before access to real governed data is available.
+:::
+
+### 4.2 Source 2 — CMS Data API (JSON)
+
+To meet the requirement for a second type of data source, the project accesses the **CMS Medicare Part D Prescribers by Provider and Drug** API. The public CMS dataset is aggregated at the provider/drug level, so it is **not used as the member-level Model B training data**. Instead, it demonstrates API acquisition and provides external Part D prescribing context.
+
+```{r}
+#| label: cms-api
+
+cms_api_url <- paste0(
+  "https://data.cms.gov/data-api/v1/dataset/",
+  "d5aa71a8-dcc0-4570-8bcf-bd39deac69fe/data",
+  "?size=500&offset=0"
+)
+
+cms_partd <- tryCatch(
+  {
+    fromJSON(cms_api_url) |>
+      as_tibble()
+  },
+  error = function(e) {
+    message("CMS API could not be reached during this render. Continuing with an empty contextual table.")
+    tibble()
+  }
+)
+
+if (nrow(cms_partd) > 0) {
+  cms_partd <- cms_partd |>
+    mutate(
+      Tot_Clms = as.numeric(Tot_Clms),
+      Tot_30day_Fills = as.numeric(Tot_30day_Fills),
+      Tot_Day_Suply = as.numeric(Tot_Day_Suply),
+      Tot_Drug_Cst = as.numeric(Tot_Drug_Cst),
+      Tot_Benes = as.numeric(Tot_Benes)
+    )
+
+  cms_partd |>
+    select(Prscrbr_State_Abrvtn, Gnrc_Name, Tot_Clms,
+           Tot_30day_Fills, Tot_Day_Suply, Tot_Benes) |>
+    slice_head(n = 10) |>
+    kable(caption = "Sample of CMS Part D API records")
+}
+```
+
+::: {.callout-note}
+### What this section demonstrates
+This is the project's second source type: **JSON returned by a REST API**, compared with the local CSV used for member-level modeling. The CMS API data contain provider/drug prescribing aggregates, not individual adherence outcomes. That limitation is stated explicitly so the public CMS data are not represented as something they are not.
+
+The `tryCatch()` wrapper also makes the report more robust. If the CMS website is temporarily unavailable during rendering, the rest of the project can still run from the submitted CSV.
+:::
+
+## 6. Scrub and Transform the Synthetic Data
+
+The raw synthetic file contains dates, logical indicators, adherence variables, intervention variables, and holdout outcomes. This section converts variables into analysis-ready formats and creates several derived features.
+
+```{r}
+#| label: clean-transform
+
+model_b <- model_b_raw |>
+  mutate(
+    snapshot_date = as.Date(snapshot_date),
+    rx_expiration_date = as.Date(rx_expiration_date),
+    pdc_dead_end_date = as.Date(pdc_dead_end_date),
+    recommended_outreach_by_date = as.Date(recommended_outreach_by_date),
+
+    # Outcome as a factor for classification summaries
+    recovery_status = factor(
+      actual_recovered,
+      levels = c(FALSE, TRUE),
+      labels = c("Did not recover", "Recovered")
+    ),
+
+    # Distance from the 80% adherence threshold
+    pdc_points_below_goal = pmax(0, 0.80 - current_pdc),
+
+    # Prescription access logic
+    refill_access_status = case_when(
+      active_refills_remaining >= 2 ~ "2+ active refills",
+      active_refills_remaining == 1 ~ "1 active refill",
+      active_refills_remaining == 0 & appointment_required ~ "No refill; appointment required",
+      active_refills_remaining == 0 & new_rx_required ~ "No refill; new Rx required",
+      TRUE ~ "Other/unknown"
+    ),
+
+    # Timing relationship between mathematical opportunity and barrier resolution
+    resolution_feasibility_ratio = case_when(
+      recovery_slack_days > 0 ~ estimated_barrier_resolution_days / recovery_slack_days,
+      TRUE ~ NA_real_
+    ),
+
+    # A simple descriptive urgency band for exploration
+    urgency_band = case_when(
+      recovery_slack_days <= 0 ~ "Dead end",
+      recovery_slack_days <= 6 ~ "Immediate",
+      recovery_slack_days <= 14 ~ "Critical",
+      recovery_slack_days <= 30 ~ "Increasing urgency",
+      recovery_slack_days <= 60 ~ "Opportunity",
+      TRUE ~ "Early opportunity"
+    )
+  )
+```
+
+::: {.callout-note}
+### What transformations were performed?
+This section performs several transformations required for analysis:
+
+- character dates are converted to true R `Date` values;
+- the recovery outcome is converted into a readable classification factor;
+- current PDC is transformed into a **distance from the 80% goal**;
+- refill information is combined into a more interpretable prescription-access category;
+- barrier-resolution time is compared with recovery slack using a **resolution feasibility ratio**;
+- recovery slack is grouped into descriptive urgency bands.
+
+These engineered variables are important because raw values such as current PDC or barrier type may be less informative than the relationship between **time remaining and time needed to resolve the case**.
+:::
+
+## 7. Apply the Model B Population Gates
+
+Model B should not be trained on every synthetic member. The project applies the same conceptual sequence that would be used in production:
+
+1. meet the CMS-style eligibility logic represented in the synthetic file;
+2. have no applicable exclusion;
+3. currently be below the 80% adherence target;
+4. remain mathematically capable of reaching 80%.
+
+```{r}
+#| label: model-b-gates
+
+population_flow <- tibble(
+  stage = c(
+    "All synthetic cases",
+    "CMS-style eligible",
+    "Eligible + currently at risk",
+    "Eligible + at risk + recoverable"
+  ),
+  n = c(
+    nrow(model_b),
+    sum(model_b$cms_eligible, na.rm = TRUE),
+    sum(model_b$cms_eligible & model_b$at_risk, na.rm = TRUE),
+    sum(model_b$model_b_population, na.rm = TRUE)
+  )
+)
+
+population_flow |>
+  kable(caption = "Model B population flow")
+
+model_b_analysis <- model_b |>
+  filter(
+    cms_eligible,
+    at_risk,
+    mathematically_recoverable,
+    model_b_population
+  )
+```
+
+::: {.callout-important}
+### Why is this gate important?
+Eligibility is treated as a **business/measure rule**, not something the predictive model should learn. Model B only begins after the eligible at-risk population has been defined. This prevents the recovery model from mixing together members who do not belong in the analytic population with members for whom recovery is actually a meaningful question.
+:::
+
+## 8. Check Data Quality and Model B Variables
+
+```{r}
+#| label: data-quality
+
+quality_check <- model_b_analysis |>
+  summarise(
+    model_b_cases = n(),
+    missing_current_pdc = sum(is.na(current_pdc)),
+    missing_prior_pdc = sum(is.na(prior_year_pdc)),
+    missing_slack = sum(is.na(recovery_slack_days)),
+    missing_barrier = sum(is.na(barrier_type)),
+    missing_refills = sum(is.na(active_refills_remaining)),
+    min_current_pdc = min(current_pdc, na.rm = TRUE),
+    max_current_pdc = max(current_pdc, na.rm = TRUE),
+    min_recovery_slack = min(recovery_slack_days, na.rm = TRUE),
+    max_recovery_slack = max(recovery_slack_days, na.rm = TRUE)
+  )
+
+quality_check |>
+  pivot_longer(everything(), names_to = "check", values_to = "value") |>
+  kable(caption = "Basic Model B data-quality checks")
+```
+
+::: {.callout-note}
+### What this section checks
+Before interpreting a model, the project verifies that important fields are present and that variables fall into reasonable synthetic ranges. In a future real-data implementation, this section would expand to test duplicate member-measure snapshots, impossible dates, negative gap values, inconsistent PDC calculations, and changes in source-system definitions.
+:::
+
+## 9. Explore the Model B Population
+
+### 8.1 Overall synthetic recovery rate
+
+```{r}
+#| label: overall-recovery
+
+recovery_summary <- model_b_analysis |>
+  count(recovery_status) |>
+  mutate(percent = n / sum(n))
+
+recovery_summary |>
+  kable(
+    digits = 3,
+    caption = "Synthetic recovery outcome among Model B cases"
+  )
+```
+
+::: {.callout-note}
+### How to read this table
+This is the outcome distribution for the cases that actually enter Model B. Because the outcomes were synthetically generated, the percentages should **not** be interpreted as real Medicare recovery rates. The purpose is to verify that the test environment contains both recovered and non-recovered cases so a classification model can be developed.
+:::
+
+### 8.2 Recovery by primary barrier
+
+```{r}
+#| label: barrier-recovery-plot
+#| fig-width: 9
+#| fig-height: 5
+
+barrier_recovery <- model_b_analysis |>
+  group_by(barrier_type) |>
+  summarise(
+    cases = n(),
+    recovery_rate = mean(actual_recovered, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  arrange(recovery_rate)
+
+ggplot(barrier_recovery,
+       aes(x = reorder(barrier_type, recovery_rate),
+           y = recovery_rate)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Synthetic recovery rate by primary barrier",
+    x = NULL,
+    y = "Recovery rate"
+  )
+```
+
+::: {.callout-note}
+### What this graphic tests
+The plot asks whether recovery opportunity differs by the type of barrier present at the snapshot date. In the future real-data model, a barrier category would be useful only if it is captured consistently and known **before** the outcome occurs. The graph is descriptive; it does not prove that the barrier itself causes the recovery outcome.
+:::
+
+### 8.3 Recovery slack and PDC dead-end pressure
+
+```{r}
+#| label: slack-plot
+#| fig-width: 8
+#| fig-height: 5
+
+model_b_analysis |>
+  ggplot(aes(x = recovery_slack_days, fill = recovery_status)) +
+  geom_histogram(position = "identity", alpha = 0.55, bins = 25) +
+  labs(
+    title = "Recovery slack among Model B cases",
+    subtitle = "Recovery slack = days remaining minus covered days still needed",
+    x = "Recovery slack days",
+    y = "Number of cases",
+    fill = "Outcome"
+  )
+```
+
+::: {.callout-note}
+### Why recovery slack matters
+`recovery_slack_days` represents how many additional uncovered days a member could theoretically accumulate before reaching a mathematical dead end. A member may have many calendar days remaining but very little recovery slack if substantial covered time is still needed to reach 80%.
+:::
+
+### 8.4 Active refills and prescription access
+
+```{r}
+#| label: refills-recovery
+#| fig-width: 8
+#| fig-height: 5
+
+refill_recovery <- model_b_analysis |>
+  group_by(active_refills_remaining) |>
+  summarise(
+    cases = n(),
+    recovery_rate = mean(actual_recovered),
+    .groups = "drop"
+  )
+
+ggplot(refill_recovery,
+       aes(x = factor(active_refills_remaining), y = recovery_rate)) +
+  geom_col() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Synthetic recovery rate by active refills remaining",
+    x = "Active refills remaining",
+    y = "Recovery rate"
+  )
+```
+
+::: {.callout-note}
+### Why active refills are included in Model B
+A member with an active refill available may be able to resolve a refill gap without waiting for the prescriber. A member with zero refills may require a refill authorization, a new prescription, or an appointment. Active refills therefore represent **prescription-access friction**, which may interact with the amount of recovery time remaining.
+:::
+
+## 10. Statistical Analysis
+
+### 9.1 Compare recovery slack between recovered and non-recovered cases
+
+```{r}
+#| label: slack-ttest
+
+slack_test <- t.test(
+  recovery_slack_days ~ actual_recovered,
+  data = model_b_analysis
+)
+
+slack_test
+```
+
+::: {.callout-note}
+### What this test asks
+The Welch two-sample t-test evaluates whether the mean recovery slack differs between synthetic cases that recovered and cases that did not recover. A statistically significant result would support an **association** between timing opportunity and recovery in this synthetic environment. It should not be described as proof of causation.
+:::
+
+### 9.2 Test whether barrier type is associated with recovery
+
+```{r}
+#| label: barrier-chi-square
+
+barrier_table <- table(
+  model_b_analysis$barrier_type,
+  model_b_analysis$actual_recovered
+)
+
+barrier_chisq <- suppressWarnings(chisq.test(barrier_table))
+barrier_chisq
+```
+
+::: {.callout-note}
+### What this test asks
+The chi-square test examines whether recovery status and barrier category are independent. If expected cell counts are too small, the result should be interpreted cautiously; a larger real dataset or regrouping of rare barrier categories may be needed.
+:::
+
+## 11. Foundational Model B — Logistic Regression
+
+Logistic regression is used as the foundational predictive model because the primary outcome is binary: the case either recovered to the synthetic year-end adherence goal or did not.
+
+To reduce leakage risk, predictors are limited to information intended to be known at the snapshot date. `final_pdc` is **never** used as a predictor.
+
+### 10.1 Train/test split
+
+```{r}
+#| label: train-test
+
+modeling_data <- model_b_analysis |>
+  transmute(
+    actual_recovered = as.integer(actual_recovered),
+    current_pdc,
+    prior_year_pdc,
+    recovery_slack_days,
+    days_overdue,
+    gap_count,
+    active_refills_remaining,
+    days_since_prescriber_visit,
+    estimated_barrier_resolution_days,
+    actionable_barrier = as.integer(actionable_barrier),
+    successful_contact = as.integer(successful_contact),
+    prior_intervention_success = as.integer(prior_intervention_success),
+    prior_recovery_flag = as.integer(prior_recovery_flag),
+    benefit_change_flag = as.integer(benefit_change_flag),
+    formulary_change_flag = as.integer(formulary_change_flag),
+    new_pa_required = as.integer(new_pa_required),
+    new_rx_required = as.integer(new_rx_required),
+    appointment_required = as.integer(appointment_required)
+  ) |>
+  drop_na()
+
+set.seed(607)
+train_ids <- sample(
+  seq_len(nrow(modeling_data)),
+  size = floor(0.80 * nrow(modeling_data))
+)
+
+train_data <- modeling_data[train_ids, ]
+test_data  <- modeling_data[-train_ids, ]
+```
+
+::: {.callout-note}
+### Why split the data?
+The model is trained on 80% of the available Model B cases and evaluated on the remaining 20%. Evaluating on unseen cases is more realistic than reporting performance on the same cases used to estimate the model coefficients.
+:::
+
+### 10.2 Fit the model
+
+```{r}
+#| label: logistic-model
+
+model_b_logit <- glm(
+  actual_recovered ~
+    current_pdc +
+    prior_year_pdc +
+    recovery_slack_days +
+    days_overdue +
+    gap_count +
+    active_refills_remaining +
+    days_since_prescriber_visit +
+    estimated_barrier_resolution_days +
+    actionable_barrier +
+    successful_contact +
+    prior_intervention_success +
+    prior_recovery_flag +
+    benefit_change_flag +
+    formulary_change_flag +
+    new_pa_required +
+    new_rx_required +
+    appointment_required,
+  data = train_data,
+  family = binomial
+)
+
+logit_results <- tidy(
+  model_b_logit,
+  exponentiate = TRUE,
+  conf.int = TRUE
+) |>
+  rename(
+    odds_ratio = estimate,
+    lower_95 = conf.low,
+    upper_95 = conf.high
+  )
+
+logit_results |>
+  select(term, odds_ratio, lower_95, upper_95, p.value) |>
+  kable(digits = 3, caption = "Model B logistic-regression odds ratios")
+```
+
+::: {.callout-note}
+### How to interpret the logistic model
+The exponentiated coefficients are **odds ratios**. An odds ratio greater than 1 is associated with higher odds of synthetic recovery when the other included variables are held constant; an odds ratio below 1 is associated with lower odds. Because this dataset is synthetic, the coefficients demonstrate how the method works rather than providing real clinical or operational effect estimates.
+
+This model is intentionally interpretable. For a future real implementation, variable selection, nonlinear effects, interactions, repeated member observations, calibration, fairness, and temporal validation would require additional work.
+:::
+
+### 10.3 Score the unseen test cases
+
+```{r}
+#| label: score-test
+
+scored_test <- test_data |>
+  mutate(
+    predicted_recovery_probability = predict(
+      model_b_logit,
+      newdata = test_data,
+      type = "response"
+    ),
+    predicted_recovered = if_else(
+      predicted_recovery_probability >= 0.50,
+      1L,
+      0L
+    )
+  )
+
+confusion <- table(
+  Predicted = scored_test$predicted_recovered,
+  Actual = scored_test$actual_recovered
+)
+
+confusion
+
+accuracy <- mean(
+  scored_test$predicted_recovered == scored_test$actual_recovered
+)
+
+accuracy
+```
+
+::: {.callout-note}
+### What the test results mean
+The confusion matrix shows correct and incorrect classifications on cases the model did not use for training. Accuracy is included as a simple introductory performance measure, but it should not be the only criterion for a future production model. A real implementation should also examine sensitivity, specificity, discrimination, calibration, and whether the chosen decision threshold supports the operational objective.
+:::
+
+### 10.4 Calibration-style validation graphic
+
+```{r}
+#| label: calibration-plot
+#| fig-width: 8
+#| fig-height: 5
+
+calibration_data <- scored_test |>
+  mutate(
+    probability_group = ntile(predicted_recovery_probability, 5)
+  ) |>
+  group_by(probability_group) |>
+  summarise(
+    mean_predicted = mean(predicted_recovery_probability),
+    observed_recovery = mean(actual_recovered),
+    cases = n(),
+    .groups = "drop"
+  )
+
+ggplot(calibration_data,
+       aes(x = mean_predicted, y = observed_recovery)) +
+  geom_point(size = 3) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  scale_x_continuous(labels = scales::percent_format(), limits = c(0, 1)) +
+  scale_y_continuous(labels = scales::percent_format(), limits = c(0, 1)) +
+  labs(
+    title = "Predicted versus observed synthetic recovery",
+    subtitle = "Points closer to the diagonal indicate better probability calibration",
+    x = "Mean predicted recovery probability",
+    y = "Observed recovery rate"
+  )
+```
+
+::: {.callout-note}
+### Why this graphic supports model validation
+A classification model can rank cases correctly but still produce poor probabilities. This graphic groups unseen test cases by predicted probability and compares the average prediction with the observed synthetic recovery rate. For Model B, calibration is important because the intended output is a **probability of recovery opportunity**, not merely a yes/no label.
+:::
+
+## 12. Feature Not Covered in Class — Decision Tree
+
+A small decision tree is included as the project's additional technique. The purpose is not to claim that the tree is superior to logistic regression. It provides a second way to examine combinations and thresholds that separate synthetic recovered and non-recovered cases.
+
+```{r}
+#| label: decision-tree
+#| fig-width: 10
+#| fig-height: 7
+
+model_b_tree <- rpart(
+  factor(actual_recovered) ~
+    current_pdc +
+    prior_year_pdc +
+    recovery_slack_days +
+    days_overdue +
+    gap_count +
+    active_refills_remaining +
+    days_since_prescriber_visit +
+    estimated_barrier_resolution_days +
+    actionable_barrier +
+    successful_contact +
+    prior_intervention_success +
+    prior_recovery_flag +
+    new_pa_required +
+    new_rx_required +
+    appointment_required,
+  data = train_data,
+  method = "class",
+  control = rpart.control(cp = 0.02, maxdepth = 4, minsplit = 20)
+)
+
+plot(model_b_tree, uniform = TRUE, margin = 0.08)
+text(model_b_tree, use.n = TRUE, all = TRUE, cex = 0.75)
+```
+
+::: {.callout-tip}
+### What is new here?
+The decision tree is a technique beyond the core workflow used in the course. Unlike logistic regression, a tree automatically creates split points and can expose interactions such as a timing variable becoming important only after another condition is met. The tree is constrained to a shallow depth so it remains interpretable and does not overfit the small synthetic training sample.
+:::
+
+## 13. Human Judgment Versus Model B
+
+The synthetic dataset also contains a human recovery-probability field. This supports the longer-term human-in-the-loop design in which a reviewer makes a prediction **before seeing the final outcome**, and the model prediction can later be compared with human judgment.
+
+```{r}
+#| label: human-vs-outcome
+
+human_comparison <- model_b_analysis |>
+  filter(!is.na(human_probability)) |>
+  mutate(
+    human_probability_group = cut(
+      human_probability,
+      breaks = c(0, .33, .66, 1),
+      labels = c("Low", "Moderate", "High"),
+      include.lowest = TRUE
+    )
+  ) |>
+  group_by(human_probability_group) |>
+  summarise(
+    cases = n(),
+    mean_human_probability = mean(human_probability),
+    observed_recovery = mean(actual_recovered),
+    .groups = "drop"
+  )
+
+human_comparison |>
+  kable(digits = 3, caption = "Human-labeled recovery probability versus synthetic outcome")
+```
+
+::: {.callout-note}
+### Why include human judgment?
+The eventual Model B environment is intended to support structured expert review. Human predictions can become a baseline that the statistical model must improve upon or complement. With real historical cases, this design could compare **human judgment**, **model prediction**, and eventually **human + model** performance.
+:::
+
+## 14. Operational Timing Logic
+
+Model B is intended to answer not only *who may recover*, but *whether there is enough time to act*.
+
+The synthetic file contains:
+
+- `recovery_slack_days`: additional uncovered days available before the PDC goal becomes mathematically unreachable;
+- `pdc_dead_end_date`: the prototype date at which the member reaches that mathematical boundary;
+- `estimated_barrier_resolution_days`: a synthetic placeholder for how long the current barrier may take to resolve;
+- `effective_outreach_window_days`: recovery slack minus expected resolution time and a small safety buffer;
+- `recommended_outreach_by_date`: a prototype latest date for intervention to begin.
+
+```{r}
+#| label: outreach-window-summary
+
+outreach_window_summary <- model_b_analysis |>
+  summarise(
+    median_recovery_slack = median(recovery_slack_days),
+    median_estimated_resolution_days = median(estimated_barrier_resolution_days),
+    median_effective_outreach_window = median(effective_outreach_window_days),
+    percent_window_already_closed = mean(effective_outreach_window_days <= 0)
+  )
+
+outreach_window_summary |>
+  kable(digits = 3, caption = "Synthetic Model B timing summary")
+```
+
+::: {.callout-warning}
+### Important limitation of `estimated_barrier_resolution_days`
+This variable is **not** based on CMS standards or observed operational turnaround times. In the synthetic environment, it was created using placeholder assumptions based on barrier type, prior-authorization requirements, appointment requirements, and refill availability. In a real implementation, this field should be estimated from historical timestamps such as successful contact date, provider response date, barrier-resolution date, and refill date.
+:::
+
+## 15. Key Findings to Report
+
+```{r}
+#| label: key-results
+
+key_results <- model_b_analysis |>
+  summarise(
+    n_model_b = n(),
+    synthetic_recovery_rate = mean(actual_recovered),
+    mean_pdc_recovered = mean(current_pdc[actual_recovered]),
+    mean_pdc_not_recovered = mean(current_pdc[!actual_recovered]),
+    mean_slack_recovered = mean(recovery_slack_days[actual_recovered]),
+    mean_slack_not_recovered = mean(recovery_slack_days[!actual_recovered]),
+    mean_refills_recovered = mean(active_refills_remaining[actual_recovered]),
+    mean_refills_not_recovered = mean(active_refills_remaining[!actual_recovered])
+  )
+
+key_results |>
+  pivot_longer(everything(), names_to = "metric", values_to = "value") |>
+  kable(digits = 3, caption = "Selected synthetic findings")
+```
+
+::: {.callout-note}
+### How this section supports the conclusion
+This table concentrates the major descriptive comparisons that should be referenced in the written conclusion. The final interpretation should be based on the values produced by the rendered analysis rather than assuming in advance which variable will be strongest.
+:::
+
+## 16. Conclusion
+
+This project demonstrates a reproducible analytical foundation for **Model B**, a medication-adherence recovery-opportunity framework. Instead of asking only whether an at-risk member is likely to finish non-adherent, Model B narrows the population to cases that are eligible, currently below target, and still mathematically capable of reaching the PDC goal. It then considers whether the member's remaining recovery time is compatible with the operational effort that may be required to resolve the case.
+
+The synthetic analysis is designed to examine several categories of information: current and prior adherence, refill gaps, recovery slack, active refills, prescriber recency, new-prescription or appointment requirements, benefit/formulary changes, barriers, previous outreach response, and historical recovery. Logistic regression provides an interpretable foundational classifier, while the decision tree demonstrates an additional modeling technique that can identify simple threshold-based patterns.
+
+The most important limitation is that the member-level dataset and outcomes are synthetic. Therefore, the numerical findings in this report should be interpreted as validation of the **workflow and model design**, not as estimates of real Medicare member behavior. A future implementation would replace the synthetic file with governed historical pharmacy, eligibility, formulary, provider, and outreach data and would estimate barrier-resolution timing from observed operational events.
+
+The long-term value of Model B is the ability to move from a general risk flag toward a more actionable question: **which at-risk members still have a realistic opportunity to recover, and when must a successful intervention occur for that opportunity to remain meaningful?**
+
+## 17. Challenge Encountered and Resolution
+
+A major challenge in this project is that no single public member-level dataset contains all variables required for the proposed recovery-opportunity model. Public CMS prescribing data are aggregated and cannot provide member-specific PDC trajectories, individual outreach history, active prescription refills, or final recovery outcomes.
+
+The solution was to separate the purposes of the two data sources. The CMS API is used to demonstrate reproducible acquisition of real Medicare Part D prescribing data and provide external context, while a documented synthetic member-level file is used to develop and test Model B logic. This keeps the project reproducible without misrepresenting aggregate CMS data as member-level adherence data.
+
+A second challenge is avoiding **data leakage**. Final PDC and future recovery outcomes are available in the synthetic dataset for validation, but they are deliberately excluded from the predictors. In a future historical implementation, each training row should represent a point-in-time snapshot containing only information available on or before the model-run date.
+
+## 18. Reproducibility Checklist
+
+- The project uses a relative CSV path: `data/Model_B_Synthetic_Starter_Data.csv`.
+- No local `/Users/...` or desktop paths are used.
+- The CMS source is accessed programmatically through a public JSON API.
+- A fixed random seed is used for the train/test split.
+- All transformations and derived variables are created in this `.qmd`.
+- Final outcome variables are not used as predictors.
+- The submitted project folder should contain this `.qmd` and the `data/` directory.
+
+## 19. References
+
+Centers for Medicare & Medicaid Services. (2026). *2027 Part C & D Star Ratings Technical Notes*. U.S. Department of Health and Human Services.
+
+Centers for Medicare & Medicaid Services. (2026). *Medicare Part D Prescribers by Provider and Drug — 2024*. Data.CMS.gov.
+
+R Core Team. (2026). *R: A language and environment for statistical computing*. R Foundation for Statistical Computing.
+
+Wickham, H., Çetinkaya-Rundel, M., & Grolemund, G. (2023). *R for Data Science* (2nd ed.). O'Reilly Media.
+
+## Appendix A — Variables Used in the Foundational Model
+
+```{r}
+#| label: variable-list
+
+tribble(
+  ~Variable, ~Role,
+  "current_pdc", "Current adherence trajectory",
+  "prior_year_pdc", "Historical adherence",
+  "recovery_slack_days", "Time before mathematical PDC dead end",
+  "days_overdue", "Current refill delay",
+  "gap_count", "Repeated refill-gap behavior",
+  "active_refills_remaining", "Prescription access",
+  "days_since_prescriber_visit", "Prescriber recency",
+  "estimated_barrier_resolution_days", "Prototype time needed to resolve barrier",
+  "actionable_barrier", "Whether current barrier has an operational action path",
+  "successful_contact", "Member engagement/outreach",
+  "prior_intervention_success", "Historical response to intervention",
+  "prior_recovery_flag", "Historical recovery behavior",
+  "benefit_change_flag", "Benefit-context change",
+  "formulary_change_flag", "Medication-access context",
+  "new_pa_required", "Prior-authorization friction",
+  "new_rx_required", "Prescriber action required",
+  "appointment_required", "Additional provider-access friction"
+) |>
+  kable(caption = "Foundational Model B predictor set")
+```
+
+::: {.callout-note}
+### Final note
+The purpose of the foundational model is not to include every possible variable. It creates a transparent baseline that can be evaluated, challenged, and expanded. Future versions could incorporate longitudinal refill patterns, interactions, time-to-event modeling, and treatment-effect methods once valid historical intervention data are available.
+:::
